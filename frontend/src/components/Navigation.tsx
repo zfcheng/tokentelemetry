@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   LayoutDashboard, Folder, BarChart3, Activity, Settings2,
-  PanelLeftOpen, PanelLeftClose, Zap,
+  PanelLeftOpen, PanelLeftClose, Zap, ShieldAlert,
 } from "lucide-react";
 import { useResource } from "@/lib/api";
 import { ALL_AGENT_KEYS, getAgent } from "@/lib/agents";
@@ -19,6 +19,7 @@ interface NavigationProps {
 
 const LINKS = [
   { name: "Dashboard", href: "/",         icon: LayoutDashboard },
+  { name: "Agent Monitor", href: "/agent-monitor", icon: ShieldAlert },
   { name: "Projects",  href: "/projects", icon: Folder },
   { name: "Analytics", href: "/analytics", icon: BarChart3 },
   { name: "Local Models", href: "/local-models", icon: Zap },

@@ -5,6 +5,7 @@ import os
 import re
 import hmac
 import json
+import shlex
 import yaml
 import sqlite3
 from pathlib import Path
@@ -3689,6 +3690,174 @@ async def get_sessions(fresh: bool = False):
     return await get_sessions_cached(fresh=fresh)
 
 
+def _find_session_summary(session_id: str, agent: str, sessions: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    for s in sessions:
+        if s.get("id") == session_id and s.get("agent") == agent:
+            return s
+    for s in sessions:
+        if s.get("id") == session_id:
+            return s
+    return None
+
+
+def _session_log_files(session_id: str, agent: str) -> List[Path]:
+    if agent == "codex":
+        return list(CODEX_DIR.glob(f"sessions/**/rollout-*{session_id}*.jsonl"))
+    if agent == "claude":
+        return list(CLAUDE_DIR.glob(f"projects/**/{session_id}.jsonl")) or list(CLAUDE_DIR.glob(f"sessions/{session_id}.json"))
+    return []
+
+
+def _event_cwd(event: Dict[str, Any]) -> Optional[str]:
+    for key in ("cwd", "project", "working_directory"):
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    payload = event.get("payload")
+    if isinstance(payload, dict):
+        for key in ("cwd", "project", "working_directory"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _raw_session_cwd(session_id: str, agent: str) -> Optional[str]:
+    for path in _session_log_files(session_id, agent):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        event = json.loads(line)
+                    except Exception:
+                        continue
+                    cwd = _event_cwd(event)
+                    if cwd:
+                        return cwd
+        except OSError:
+            continue
+    return None
+
+
+def _usable_cwd(raw_cwd: Optional[str], summary: Optional[Dict[str, Any]]) -> Optional[str]:
+    candidates = [raw_cwd]
+    if summary:
+        project = summary.get("project")
+        if isinstance(project, str):
+            candidates.append(project)
+    for value in candidates:
+        if not value or value == "unknown":
+            continue
+        p = Path(value).expanduser()
+        if p.exists() and p.is_dir():
+            return str(p)
+    return None
+
+
+def _resume_command(session_id: str, agent: str) -> Optional[List[str]]:
+    if agent == "codex":
+        return ["codex", "resume", session_id]
+    if agent == "claude":
+        return ["claude", "--resume", session_id]
+    return None
+
+
+def _unsupported_resume_target(session_id: str, agent: str, reason_code: str, reason: str) -> Dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "agent": agent,
+        "supported": False,
+        "kind": "not_supported",
+        "reason_code": reason_code,
+        "reason": reason,
+        "capabilities": [],
+    }
+
+
+def _build_resume_target(session_id: str, agent: str, sessions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    command = _resume_command(session_id, agent)
+    if not command:
+        return _unsupported_resume_target(
+            session_id,
+            agent,
+            "agent_not_supported",
+            "当前只支持 Codex 和 Claude Code 的继续工作入口。",
+        )
+
+    summary = _find_session_summary(session_id, agent, sessions)
+    cwd = _usable_cwd(_raw_session_cwd(session_id, agent), summary)
+    if not cwd:
+        return _unsupported_resume_target(
+            session_id,
+            agent,
+            "cwd_unavailable",
+            "未找到可打开的本地工作目录，无法安全启动终端。",
+        )
+
+    display_command = shlex.join(command)
+    return {
+        "session_id": session_id,
+        "agent": agent,
+        "supported": True,
+        "kind": "terminal",
+        "label": "继续工作",
+        "cwd": cwd,
+        "command": command,
+        "display_command": display_command,
+        "capabilities": ["copy_command", "open_terminal"],
+        "reason": "可以在本机终端中恢复这个会话。",
+        "codex_thread_url": None,
+    }
+
+
+def _open_resume_terminal(target: Dict[str, Any]) -> Dict[str, Any]:
+    if not target.get("supported") or "open_terminal" not in (target.get("capabilities") or []):
+        return {"ok": False, "reason": target.get("reason") or "这个会话不支持打开终端。"}
+    if sys.platform != "darwin":
+        return {"ok": False, "reason": "当前只实现了 macOS Terminal 打开方式。"}
+
+    cwd = target.get("cwd")
+    command = target.get("command")
+    if not isinstance(cwd, str) or not isinstance(command, list) or not all(isinstance(x, str) for x in command):
+        return {"ok": False, "reason": "恢复命令不完整。"}
+    if not Path(cwd).expanduser().is_dir():
+        return {"ok": False, "reason": "工作目录不存在，无法打开终端。"}
+
+    out_dir = data_dir() / "resume_commands"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script = out_dir / f"resume-{target.get('agent', 'agent')}-{target.get('session_id', 'session')}.command"
+    script.write_text(
+        "#!/bin/zsh\n"
+        "set -e\n"
+        f"cd {shlex.quote(cwd)}\n"
+        f"exec {shlex.join(command)}\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o700)
+    _subprocess.run(["open", "-a", "Terminal", str(script)], check=False)
+    return {"ok": True, "script": str(script), "cwd": cwd, "display_command": target.get("display_command")}
+
+
+@app.get("/sessions/{session_id}/resume-target")
+async def get_session_resume_target(session_id: str, agent: str):
+    sessions = await get_sessions_cached()
+    return _build_resume_target(session_id, agent, sessions)
+
+
+@app.post("/sessions/{session_id}/resume/open-terminal")
+async def open_session_resume_terminal(session_id: str, agent: str, request: Request):
+    from fastapi import HTTPException
+    client = request.client.host if request.client else None
+    if not _is_loopback(client):
+        raise HTTPException(status_code=403, detail="Opening a local terminal is only available from loopback.")
+    sessions = await get_sessions_cached()
+    target = _build_resume_target(session_id, agent, sessions)
+    result = _open_resume_terminal(target)
+    if not result.get("ok"):
+        return JSONResponse(status_code=422, content=result)
+    return result
+
+
 @app.get("/pricing")
 async def get_pricing():
     """Return the static pricing table and the date it was last refreshed."""
@@ -4144,29 +4313,43 @@ async def get_session_detail(session_id: str, agent: str):
         try:
             srow = conn.execute("SELECT id FROM session WHERE id=?", (session_id,)).fetchone()
             if not srow: return {"error": "Not found"}
-            # Build a message_id → role map so each part can be tagged correctly.
+            # Build a message_id → role map so each part can be tagged correctly,
+            # plus a message_id → tokens map so the per-call context-usage card can
+            # decompose context (OpenCode stores tokens at message, not part, level).
             role_by_msg: Dict[str, str] = {}
+            tokens_by_msg: Dict[str, Any] = {}
             for mrow in conn.execute("SELECT id, data FROM message WHERE session_id=? ORDER BY time_created", (session_id,)):
                 try:
                     md = json.loads(mrow["data"] or "{}")
                 except Exception: md = {}
                 role_by_msg[mrow["id"]] = md.get("role") or "assistant"
+                if isinstance(md.get("tokens"), dict):
+                    tokens_by_msg[mrow["id"]] = md["tokens"]
             events: List[Dict[str, Any]] = []
+            tokens_emitted: Set[str] = set()
             for prow in conn.execute("SELECT message_id, time_created, data FROM part WHERE session_id=? ORDER BY time_created", (session_id,)):
                 try:
                     p = json.loads(prow["data"] or "{}")
                 except Exception: continue
-                role = role_by_msg.get(prow["message_id"], "assistant")
+                msg_id = prow["message_id"]
+                role = role_by_msg.get(msg_id, "assistant")
                 ts_ms = prow["time_created"]
                 base = {"timestamp": ts_ms, "normalized_timestamp": ts_ms}
+                # Attach the message's token totals to its first assistant event so
+                # the context-usage parser sees one reading per model call (no dupes).
+                def _with_tokens(payload: Dict[str, Any]) -> Dict[str, Any]:
+                    if role != "user" and msg_id not in tokens_emitted and msg_id in tokens_by_msg:
+                        payload["tokens"] = tokens_by_msg[msg_id]
+                        tokens_emitted.add(msg_id)
+                    return payload
                 ptype = p.get("type")
                 if ptype == "text":
                     if role == "user":
                         events.append({"type": "user", "payload": {"content": p.get("text", "")}, **base})
                     else:
-                        events.append({"type": "assistant", "payload": {"content": p.get("text", "")}, **base})
+                        events.append({"type": "assistant", "payload": _with_tokens({"content": p.get("text", "")}), **base})
                 elif ptype == "reasoning":
-                    events.append({"type": "assistant_thinking", "payload": {"text": p.get("text", "")}, **base})
+                    events.append({"type": "assistant_thinking", "payload": _with_tokens({"text": p.get("text", "")}), **base})
                 elif ptype == "tool":
                     events.append({"type": "tool_call", "payload": {
                         "tool": p.get("tool"),

@@ -20,6 +20,8 @@ const net = require('net');
 const crypto = require('crypto');
 const os = require('os');
 
+process.title = 'tokentelemetry';
+
 const rootDir = path.resolve(__dirname, '..');
 const backendDir = path.join(rootDir, 'backend');
 const frontendDir = path.join(rootDir, 'frontend');

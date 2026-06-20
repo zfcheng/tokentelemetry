@@ -17,6 +17,12 @@ import LocalPowerInsights from "@/components/insights/LocalPowerInsights";
 import { formatTokens, formatCost } from "@/lib/format";
 import { costFraming, type BillingConfig } from "@/lib/billing";
 import {
+  inferSessionRuntimeStatus,
+  runtimeStatusDescription,
+  type RuntimeStatus,
+  type RuntimeStatusResult,
+} from "@/lib/sessionRuntimeStatus";
+import {
   PageHeader, StatTile, Section, Card, CardHeader, CardTitle, CardEyebrow,
   Table, THead, TBody, TR, TH, TD, AgentBadge, Badge, Button, EmptyState, Skeleton,
 } from "@/components/ui";
@@ -36,6 +42,9 @@ interface Session {
   antigravity_source?: string;
   /** Hermes-only: cli / telegram / cron / etc. */
   source_subtype?: string;
+  ended_at?: string | number | null;
+  end_reason?: string | null;
+  status?: string | null;
 }
 
 interface AnalyticsResponse {
@@ -71,6 +80,7 @@ export default function Home() {
   const totalModelSessions = modelRows.reduce((a, r) => a + r.session_count, 0) || 1;
 
   const loading = sessionsRes.loading;
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const [showLocalPower, setShowLocalPower] = useState(false);
   useEffect(() => {
@@ -79,6 +89,19 @@ export default function Home() {
     window.addEventListener("storage", check);
     return () => window.removeEventListener("storage", check);
   }, []);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const sessionsWithRuntime = sessions.map((session) => ({
+    session,
+    runtime: inferSessionRuntimeStatus({ session, now: nowTick }),
+  }));
+  const observableSessions = sessionsWithRuntime.filter(({ runtime }) =>
+    runtime.status === "running" || runtime.status === "waiting_user"
+  );
+  const runningCount = observableSessions.filter(({ runtime }) => runtime.status === "running").length;
 
   return (
     <div className="px-8 py-8 max-w-[1600px] mx-auto space-y-10 pb-20">
@@ -148,6 +171,37 @@ export default function Home() {
       </Section>
 
       {showLocalPower && <LocalPowerInsights forceShow={true} />}
+
+      {observableSessions.length > 0 && (
+        <Section
+          title="活跃会话"
+          description="基于最近写入时间和结束标记推断；只有摘要数据时会用低置信度标注。"
+        >
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {observableSessions.slice(0, 6).map(({ session: s, runtime }) => (
+              <Link
+                key={`${s.agent}-${s.id}`}
+                href={`/sessions/${s.id}?agent=${s.agent}&from=${encodeURIComponent(pathname)}`}
+                className="rounded-[var(--tt-radius-lg)] border border-[var(--tt-border)] bg-[var(--tt-panel)] p-3 hover:border-[var(--tt-border-strong)] hover:tt-tint-1 transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <AgentBadge agent={s.agent} />
+                  <RuntimeStatusBadge runtime={runtime} />
+                </div>
+                <div className="mt-2 text-[12px] text-[var(--tt-fg)] truncate">
+                  {s.display || s.text || "No message content"}
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--tt-fg-dim)] truncate">
+                  {runtime.reason}
+                </div>
+              </Link>
+            ))}
+          </div>
+          <p className="mt-3 text-[11px] text-[var(--tt-fg-muted)]">
+            当前推断运行中 {runningCount} 个，等待用户 {observableSessions.length - runningCount} 个。
+          </p>
+        </Section>
+      )}
 
       {/* Connected agents — split into coding vs autonomous */}
       {availableAgents.length > 0 && (() => {
@@ -249,11 +303,12 @@ export default function Home() {
                     <TH className="pl-5">Agent</TH>
                     <TH>Project</TH>
                     <TH>Context</TH>
+                    <TH>状态</TH>
                     <TH className="text-right pr-5">Time</TH>
                   </TR>
                 </THead>
                 <TBody>
-                  {sessions.slice(0, 50).map((s, i) => (
+                  {sessionsWithRuntime.slice(0, 50).map(({ session: s, runtime }, i) => (
                     <TR key={`${s.agent}-${s.id}-${i}`} interactive>
                       <TD className="pl-5">
                         <Link href={`/sessions/${s.id}?agent=${s.agent}&from=${encodeURIComponent(pathname)}`} className="flex items-center gap-1.5">
@@ -276,6 +331,11 @@ export default function Home() {
                           {s.display || s.text || (
                             <span className="italic text-[var(--tt-fg-faint)]">No message content</span>
                           )}
+                        </Link>
+                      </TD>
+                      <TD>
+                        <Link href={`/sessions/${s.id}?agent=${s.agent}&from=${encodeURIComponent(pathname)}`} className="block">
+                          <RuntimeStatusBadge runtime={runtime} />
                         </Link>
                       </TD>
                       <TD className="text-right pr-5 tabular text-[11px] text-[var(--tt-fg-muted)] group-hover:text-[var(--tt-brand)] transition-colors">
@@ -381,6 +441,33 @@ export default function Home() {
       </div>
     </div>
   );
+}
+
+function RuntimeStatusBadge({ runtime }: { runtime: RuntimeStatusResult }) {
+  const variant = runtimeStatusVariant(runtime.status);
+  return (
+    <Badge
+      variant={variant}
+      size="xs"
+      title={`${runtime.reason} 置信度：${runtime.confidence}。${runtimeStatusDescription(runtime.status)}`}
+      className="whitespace-nowrap"
+    >
+      {runtime.status === "running" && (
+        <span className="relative flex w-1.5 h-1.5">
+          <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-50 animate-ping" />
+          <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-current" />
+        </span>
+      )}
+      {runtime.label}
+    </Badge>
+  );
+}
+
+function runtimeStatusVariant(status: RuntimeStatus): "success" | "warn" | "info" | "neutral" {
+  if (status === "running") return "success";
+  if (status === "waiting_user") return "warn";
+  if (status === "completed") return "info";
+  return "neutral";
 }
 
 function ActivityLoading() {

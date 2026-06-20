@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useEffect, useState, useMemo, useRef } from "react";
+import React, { useEffect, useState, useMemo, useRef, useCallback } from "react";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowLeft, Brain, Code, MessageSquare, Terminal, User, FileText, Activity, Zap, Info, Sparkles, GitBranch, LayoutPanelLeft, ListMusic, ChevronRight, ChevronLeft, Play, Pause, Wrench, Cpu, Folder, AlertTriangle, Hash, Clock, FileCode, Settings2, ChevronDown, ChevronUp, Copy } from "lucide-react";
+import { ArrowLeft, Brain, Code, MessageSquare, Terminal, User, FileText, Activity, Zap, Info, Sparkles, GitBranch, LayoutPanelLeft, ListMusic, ChevronRight, ChevronLeft, Play, Pause, Wrench, Cpu, Folder, AlertTriangle, Hash, Clock, FileCode, Settings2, ChevronDown, ChevronUp, Copy, RefreshCw } from "lucide-react";
 import Link from "next/link";
 import { format } from "date-fns";
 import { AgentBadge, Badge, Button, Skeleton } from "@/components/ui";
@@ -15,6 +15,25 @@ import SummaryPanel from "@/components/summarizer/SummaryPanel";
 import { apiFetch, artifactUrl } from "@/lib/api";
 import { formatTokens, formatCost } from "@/lib/format";
 import { resolveSessionBackTarget } from "@/lib/navigation";
+import { buildContextUsageTurns, collectTurnDetails, type ContextUsageEvent, type ContextUsageTurn } from "@/lib/contextUsage";
+import { analyzeSessionQuality, type QualityEvent, type QualityInsight, type QualitySeverity } from "@/lib/sessionQualityInsights";
+import {
+  inferSessionRuntimeStatus,
+  runtimeStatusDescription,
+  type RuntimeEvent,
+  type RuntimeStatus,
+  type RuntimeStatusResult,
+} from "@/lib/sessionRuntimeStatus";
+import { canOpenResumeTerminal, resumeCommandText, resumeTargetMessage, type ResumeTarget } from "@/lib/sessionResume";
+import { buildModelSegments, type ModelSegment } from "@/lib/modelSegments";
+import {
+  buildHandoffPacket,
+  buildHandoffTarget,
+  detectHandoffSignals,
+  handoffTargetOptions,
+  type HandoffSignal,
+  type HandoffTarget,
+} from "@/lib/sessionHandoff";
 
 interface Artifact {
   name: string;
@@ -46,6 +65,8 @@ interface Session {
   source_subtype?: string;
   parent_session_id?: string | null;
   end_reason?: string | null;
+  ended_at?: string | number | null;
+  status?: string | null;
 }
 
 interface Event {
@@ -193,12 +214,22 @@ export default function SessionDetailPage() {
   })();
 
   const [events, setEvents] = useState<Event[]>([]);
+  const [rawEvents, setRawEvents] = useState<ContextUsageEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [sessionInfo, setSessionInfo] = useState<Session | null>(null);
   const [hermesOverlay, setHermesOverlay] = useState<any | null>(null);
   const [allHermesSessions, setAllHermesSessions] = useState<Session[] | null>(null);
   const [grokForensics, setGrokForensics] = useState<any | null>(null);
   const [delegation, setDelegation] = useState<any | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [resumeTarget, setResumeTarget] = useState<ResumeTarget | null>(null);
+  const [resumeActionStatus, setResumeActionStatus] = useState<string | null>(null);
+  const [resumeCopyStatus, setResumeCopyStatus] = useState<string | null>(null);
+  const [openingResume, setOpeningResume] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
+  const [selectedHandoffAgent, setSelectedHandoffAgent] = useState("codex");
+  const [handoffCopyStatus, setHandoffCopyStatus] = useState<string | null>(null);
   // Subagent drill-in: holds the spawn entry whose trace is open in the
   // slide-over viewer. Parent trace state (scrubber, tabs) stays untouched.
   const [subagentView, setSubagentView] = useState<any | null>(null);
@@ -214,61 +245,79 @@ export default function SessionDetailPage() {
   const [projectConfig, setProjectConfig] = useState<any>(null);
   const stepRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
-  useEffect(() => {
-    if (id && agent) {
-      // 1. Fetch Session Metadata (for tokens/insights)
-      apiFetch(`/sessions`)
-        .then(res => res.json())
-        .then(data => {
-           const info = data.find((s: any) => s.id === id);
-           if (info) setSessionInfo(info);
-           if (agent === "hermes") {
-             setAllHermesSessions(data.filter((s: any) => s.agent === "hermes"));
-           }
-        })
-        .catch(() => {});
+  const loadSessionData = useCallback(async (mode: "initial" | "manual" = "initial") => {
+    if (!id || !agent) return;
+    if (mode === "initial") setLoading(true);
+    setRefreshing(true);
+    setResumeActionStatus(null);
 
-      // 2. Fetch Detailed Trace
-      apiFetch(`/sessions/${id}?agent=${agent}`)
-        .then((res) => res.json())
-        .then((data) => {
-          const evts = normalizeTraceEvents(agent, data);
-          setEvents(evts);
-          setPlaybackIndex(evts.length);
-          setLoading(false)
-        })
-        .catch((err) => {
-          console.error("Failed to fetch session detail:", err);
-          setLoading(false);
-        });
+    try {
+      const [sessionsResult, traceResult, hermesResult, grokResult, delegationResult, resumeResult] = await Promise.allSettled([
+        apiFetch(`/sessions`).then(res => res.json()),
+        apiFetch(`/sessions/${id}?agent=${agent}`).then(res => res.json()),
+        agent === "hermes"
+          ? apiFetch(`/sessions/${id}/hermes-overlay`).then(res => res.json())
+          : Promise.resolve(null),
+        agent === "grok"
+          ? apiFetch(`/sessions/${id}/grok-forensics`).then(res => res.json())
+          : Promise.resolve(null),
+        ["claude", "cursor", "opencode", "hermes", "grok", "codex", "antigravity"].includes(agent)
+          ? apiFetch(`/sessions/${id}/delegation?agent=${agent}`).then(res => res.json())
+          : Promise.resolve(null),
+        ["codex", "claude"].includes(agent)
+          ? apiFetch(`/sessions/${id}/resume-target?agent=${agent}`).then(res => res.json())
+          : Promise.resolve({
+              supported: false,
+              kind: "not_supported",
+              capabilities: [],
+              reason: "当前 agent 暂不支持继续工作入口。",
+            }),
+      ]);
 
-      // 3. Hermes-only overlay: per-API-call latency, cache hit, memory I/O
-      if (agent === "hermes") {
-        apiFetch(`/sessions/${id}/hermes-overlay`)
-          .then(res => res.json())
-          .then(data => setHermesOverlay(data))
-          .catch(() => setHermesOverlay(null));
+      if (sessionsResult.status === "fulfilled") {
+        const sessions = sessionsResult.value;
+        const info = Array.isArray(sessions) ? sessions.find((s: any) => s.id === id) : null;
+        if (info) setSessionInfo(info);
+        setAllHermesSessions(agent === "hermes" && Array.isArray(sessions)
+          ? sessions.filter((s: any) => s.agent === "hermes")
+          : null);
       }
 
-      // 4. Grok Build rich forensics (token progression, permissions, tools, phases, plan mode)
-      if (agent === "grok") {
-        apiFetch(`/sessions/${id}/grok-forensics`)
-          .then(res => res.json())
-          .then(data => setGrokForensics(data))
-          .catch(() => setGrokForensics(null));
+      if (traceResult.status === "fulfilled") {
+        const data = traceResult.value;
+        setRawEvents(Array.isArray(data) ? data : data?.messages || []);
+        const evts = normalizeTraceEvents(agent, data);
+        setEvents(evts);
+        setPlaybackIndex(evts.length);
+      } else {
+        console.error("Failed to fetch session detail:", traceResult.reason);
+        setRawEvents([]);
       }
 
-      // 5. Delegation overlay: subagent spawns + delegated token/cost attribution.
-      // Only agents whose logs record spawns at all (claude full, cursor count-only,
-      // grok/codex/antigravity/opencode/hermes parent-child links).
-      if (["claude", "cursor", "opencode", "hermes", "grok", "codex", "antigravity"].includes(agent)) {
-        apiFetch(`/sessions/${id}/delegation?agent=${agent}`)
-          .then(res => res.json())
-          .then(data => setDelegation(data && data.supported ? data : null))
-          .catch(() => setDelegation(null));
-      }
+      setHermesOverlay(hermesResult.status === "fulfilled" ? hermesResult.value : null);
+      setGrokForensics(grokResult.status === "fulfilled" ? grokResult.value : null);
+      setDelegation(delegationResult.status === "fulfilled" && delegationResult.value?.supported ? delegationResult.value : null);
+      setResumeTarget(resumeResult.status === "fulfilled" ? resumeResult.value : {
+        supported: false,
+        kind: "not_supported",
+        capabilities: [],
+        reason: "继续工作入口识别失败。",
+      });
+      setLastRefreshedAt(Date.now());
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
     }
   }, [id, agent]);
+
+  useEffect(() => {
+    loadSessionData("initial");
+  }, [loadSessionData]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Timeline Auto-play logic
   useEffect(() => {
@@ -347,6 +396,33 @@ export default function SessionDetailPage() {
     return { total: events.length, toolCalls, reasoning, userTurns, errors, duration };
   }, [events]);
 
+  // Built for every agent — the parser sniffs each agent's trace shape and yields
+  // [] when a session carries no per-call token readings (handled by the card's
+  // placeholder), so the card stays present for a consistent experience.
+  const contextUsageTurns = useMemo(
+    () => buildContextUsageTurns(rawEvents),
+    [rawEvents]
+  );
+
+  const qualityInsights = useMemo(
+    () => analyzeSessionQuality((rawEvents.length > 0 ? rawEvents : events) as QualityEvent[]),
+    [rawEvents, events]
+  );
+
+  const runtimeStatus = useMemo(
+    () => inferSessionRuntimeStatus({
+      session: sessionInfo,
+      events: (rawEvents.length > 0 ? rawEvents : events) as RuntimeEvent[],
+      now: nowTick,
+    }),
+    [sessionInfo, rawEvents, events, nowTick]
+  );
+
+  const modelSegments = useMemo(
+    () => buildModelSegments((rawEvents.length > 0 ? rawEvents : events) as any[]),
+    [rawEvents, events]
+  );
+
   // Models used across the session (distinct, in order of first appearance)
   const modelsUsed = useMemo(() => {
     const seen = new Set<string>();
@@ -398,6 +474,26 @@ export default function SessionDetailPage() {
     };
   }, [events, sessionInfo, modelsUsed, projectConfig, id]);
 
+  const handoffCwd = resumeTarget?.cwd || context.cwd;
+  const handoffSignals = useMemo(
+    () => detectHandoffSignals((rawEvents.length > 0 ? rawEvents : events) as any[], qualityInsights),
+    [rawEvents, events, qualityInsights]
+  );
+  const handoffPacket = useMemo(
+    () => buildHandoffPacket({
+      sessionId: id,
+      currentAgent: agent,
+      cwd: handoffCwd,
+      signals: handoffSignals,
+      events: (rawEvents.length > 0 ? rawEvents : events) as any[],
+    }),
+    [id, agent, handoffCwd, handoffSignals, rawEvents, events]
+  );
+  const handoffTarget = useMemo(
+    () => buildHandoffTarget(selectedHandoffAgent, handoffCwd),
+    [selectedHandoffAgent, handoffCwd]
+  );
+
   // Fetch per-project config (skills + MCPs) once we know the cwd
   useEffect(() => {
     const cwd = events.find((e) => e.type === "session_meta")?.payload?.cwd || sessionInfo?.project;
@@ -445,6 +541,45 @@ export default function SessionDetailPage() {
     requestAnimationFrame(() => {
       stepRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
+  };
+
+  const openResumeTerminal = async () => {
+    if (!agent || !canOpenResumeTerminal(resumeTarget)) return;
+    setOpeningResume(true);
+    setResumeActionStatus(null);
+    try {
+      const res = await apiFetch(`/sessions/${id}/resume/open-terminal?agent=${agent}`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setResumeActionStatus(data.reason || "打开终端失败。");
+      } else {
+        setResumeActionStatus("已打开本机终端。");
+      }
+    } catch {
+      setResumeActionStatus("打开终端失败。");
+    } finally {
+      setOpeningResume(false);
+    }
+  };
+
+  const copyHandoffText = async (value: string, successText: string) => {
+    try {
+      await navigator.clipboard?.writeText(value);
+      setHandoffCopyStatus(successText);
+    } catch {
+      setHandoffCopyStatus("复制失败，请手动选中文本复制。");
+    }
+  };
+
+  const copyResumeCommand = async () => {
+    const command = resumeCommandText(resumeTarget);
+    if (!command) return;
+    try {
+      await navigator.clipboard?.writeText(command);
+      setResumeCopyStatus("已复制恢复命令。");
+    } catch {
+      setResumeCopyStatus("复制失败，请手动复制命令。");
+    }
   };
 
   // Waterfall Logic
@@ -518,6 +653,7 @@ export default function SessionDetailPage() {
                   {modelsUsed.length > 3 && (
                     <span className="text-[10px] font-mono text-[var(--tt-fg-dim)]">+{modelsUsed.length - 3}</span>
                   )}
+                  <RuntimeStatusBadge runtime={runtimeStatus} />
                 </div>
               </div>
             </div>
@@ -563,15 +699,33 @@ export default function SessionDetailPage() {
                   )}
                 </div>
               )}
-              <Button
-                variant={splitView ? "primary" : "secondary"}
-                size="md"
-                onClick={() => setSplitView(!splitView)}
-              >
-                <LayoutPanelLeft size={14} />
-                {splitView ? "Unified view" : "Split brain"}
-              </Button>
             </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 flex-wrap">
+            {lastRefreshedAt && (
+              <span className="text-[10px] font-mono text-[var(--tt-fg-dim)]">
+                Updated {new Date(lastRefreshedAt).toLocaleTimeString()}
+              </span>
+            )}
+            <Button
+              variant="secondary"
+              size="md"
+              onClick={() => loadSessionData("manual")}
+              disabled={refreshing}
+              title="重新拉取当前会话数据"
+            >
+              <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />
+              {refreshing ? "Refreshing" : "Refresh"}
+            </Button>
+            <Button
+              variant={splitView ? "primary" : "secondary"}
+              size="md"
+              onClick={() => setSplitView(!splitView)}
+            >
+              <LayoutPanelLeft size={14} />
+              {splitView ? "Unified view" : "Split brain"}
+            </Button>
           </div>
 
           {/* Timeline scrubber */}
@@ -669,12 +823,36 @@ export default function SessionDetailPage() {
                  <SummaryPanel sessionId={id} agent={agent} />
                </div>
              )}
+             <RuntimeStatusCard
+               runtime={runtimeStatus}
+               resumeTarget={resumeTarget}
+               resumeActionStatus={resumeActionStatus}
+               resumeCopyStatus={resumeCopyStatus}
+               openingResume={openingResume}
+               onOpenResume={openResumeTerminal}
+               onCopyResumeCommand={copyResumeCommand}
+             />
+             <HandoffCard
+               signals={handoffSignals}
+               target={handoffTarget}
+               selectedTargetId={selectedHandoffAgent}
+               packet={handoffPacket}
+               copyStatus={handoffCopyStatus}
+               onSelectTarget={setSelectedHandoffAgent}
+               onCopyPacket={() => copyHandoffText(handoffPacket, "已复制交接包。")}
+               onCopyCommand={() => copyHandoffText(handoffTarget.commandPreview, "已复制命令模板。")}
+             />
+             {modelSegments.length > 0 && <ModelSegmentsCard segments={modelSegments} />}
+             <QualityInsightsCard insights={qualityInsights} eventCount={(rawEvents.length > 0 ? rawEvents.length : events.length)} />
              {/* Hermes session chain (compression / branched continuations) */}
              {agent === "hermes" && sessionInfo && allHermesSessions && (
                <HermesChainBanner current={sessionInfo} all={allHermesSessions} from={fromParam} />
              )}
              {/* Hermes performance overlay */}
              {agent === "hermes" && hermesOverlay && <HermesOverlayCard overlay={hermesOverlay} />}
+             {/* Context usage by message — per-call context decomposition for every
+                 agent; shows a placeholder when the trace carries no token readings. */}
+             {rawEvents.length > 0 && <ContextUsageCard turns={contextUsageTurns} agent={agent} events={rawEvents} context={context} />}
              {/* Grok Build forensics — token growth, permissions, tool lifecycle, plan mode */}
              {agent === "grok" && grokForensics && <GrokForensicsCard forensics={grokForensics} cost={sessionInfo?.tokens?.cost ?? sessionInfo?.cost} />}
              {/* Delegated work — subagent spawns and what they actually cost */}
@@ -986,6 +1164,889 @@ function SubagentTraceModal({ entry, agent, sessionId, onClose }: { entry: any; 
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+function RuntimeStatusCard({
+  runtime,
+  resumeTarget,
+  resumeActionStatus,
+  resumeCopyStatus,
+  openingResume,
+  onOpenResume,
+  onCopyResumeCommand,
+}: {
+  runtime: RuntimeStatusResult;
+  resumeTarget: ResumeTarget | null;
+  resumeActionStatus: string | null;
+  resumeCopyStatus: string | null;
+  openingResume: boolean;
+  onOpenResume: () => void;
+  onCopyResumeCommand: () => void;
+}) {
+  const tone = runtimeStatusTone(runtime.status);
+  const canOpen = canOpenResumeTerminal(resumeTarget);
+  const copyCommand = resumeCommandText(resumeTarget);
+  return (
+    <div className={`mb-8 bg-[var(--tt-panel)]/60 border rounded-[var(--tt-radius-lg)] p-5 ${tone.border}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[10px] font-black uppercase tracking-[0.2em] text-[var(--tt-fg-dim)] flex items-center gap-2">
+            <Activity size={12} strokeWidth={3} className={tone.icon} />
+            会话运行状态
+          </div>
+          <div className="mt-2 text-[13px] leading-relaxed text-[var(--tt-fg)]">
+            {runtime.reason}
+          </div>
+          <div className="mt-1 text-[10px] text-[var(--tt-fg-dim)]">
+            {runtimeStatusDescription(runtime.status)}
+            {runtime.lastEventAt && (
+              <span className="ml-2 font-mono">
+                最后事件：{new Date(runtime.lastEventAt).toLocaleString()}
+              </span>
+            )}
+          </div>
+          <div className="mt-3 rounded border border-[var(--tt-border)] bg-[var(--tt-sunken)] px-3 py-2">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[10px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)]">继续工作入口</div>
+                <div className="mt-1 text-[11px] text-[var(--tt-fg-muted)] truncate" title={resumeTargetMessage(resumeTarget)}>
+                  {resumeTargetMessage(resumeTarget)}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={onCopyResumeCommand}
+                  disabled={!copyCommand}
+                  title={copyCommand ? `复制命令：${copyCommand}` : resumeTargetMessage(resumeTarget)}
+                >
+                  <Copy size={13} />
+                  复制恢复命令
+                </Button>
+                <Button
+                  variant={canOpen ? "primary" : "secondary"}
+                  size="sm"
+                  onClick={onOpenResume}
+                  disabled={!canOpen || openingResume}
+                  title={canOpen ? "在本机 Terminal 中恢复这个会话" : resumeTargetMessage(resumeTarget)}
+                >
+                  <Terminal size={13} />
+                  {openingResume ? "打开中" : "继续工作"}
+                </Button>
+              </div>
+            </div>
+            {resumeActionStatus && (
+              <div className="mt-2 text-[10px] text-[var(--tt-fg-muted)]">{resumeActionStatus}</div>
+            )}
+            {resumeCopyStatus && (
+              <div className="mt-2 text-[10px] text-[var(--tt-success-fg)]">{resumeCopyStatus}</div>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-col items-end gap-1 shrink-0">
+          <RuntimeStatusBadge runtime={runtime} />
+          <span className="text-[9px] uppercase tracking-[0.16em] text-[var(--tt-fg-dim)]">
+            {runtime.confidence === "high" ? "高置信度" : runtime.confidence === "medium" ? "中置信度" : "低置信度"}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RuntimeStatusBadge({ runtime }: { runtime: RuntimeStatusResult }) {
+  const tone = runtimeStatusTone(runtime.status);
+  return (
+    <span
+      title={`${runtime.reason} ${runtimeStatusDescription(runtime.status)}`}
+      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] font-semibold whitespace-nowrap ${tone.badge}`}
+    >
+      {runtime.status === "running" && (
+        <span className="relative flex w-1.5 h-1.5">
+          <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-50 animate-ping" />
+          <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-current" />
+        </span>
+      )}
+      {runtime.label}
+    </span>
+  );
+}
+
+function runtimeStatusTone(status: RuntimeStatus) {
+  if (status === "running") {
+    return {
+      icon: "text-[var(--tt-success-fg)]",
+      border: "border-[var(--tt-success-bd)]",
+      badge: "bg-[var(--tt-success-bg)] text-[var(--tt-success-fg)] border-[var(--tt-success-bd)]",
+    };
+  }
+  if (status === "waiting_user") {
+    return {
+      icon: "text-[var(--tt-warn-fg)]",
+      border: "border-[var(--tt-warn-bd)]",
+      badge: "bg-[var(--tt-warn-bg)] text-[var(--tt-warn-fg)] border-[var(--tt-warn-bd)]",
+    };
+  }
+  if (status === "completed") {
+    return {
+      icon: "text-[var(--tt-info-fg)]",
+      border: "border-[var(--tt-info-bd)]",
+      badge: "bg-[var(--tt-info-bg)] text-[var(--tt-info-fg)] border-[var(--tt-info-bd)]",
+    };
+  }
+  return {
+    icon: "text-[var(--tt-fg-dim)]",
+    border: "border-[var(--tt-border)]",
+    badge: "tt-tint-2 text-[var(--tt-fg-muted)] border-[var(--tt-border)]",
+  };
+}
+
+function HandoffCard({
+  signals,
+  target,
+  selectedTargetId,
+  packet,
+  copyStatus,
+  onSelectTarget,
+  onCopyPacket,
+  onCopyCommand,
+}: {
+  signals: HandoffSignal[];
+  target: HandoffTarget;
+  selectedTargetId: string;
+  packet: string;
+  copyStatus: string | null;
+  onSelectTarget: (id: string) => void;
+  onCopyPacket: () => void;
+  onCopyCommand: () => void;
+}) {
+  const hasSignals = signals.length > 0;
+  return (
+    <div className="mb-8 bg-[var(--tt-panel)]/60 border border-[var(--tt-border)] rounded-[var(--tt-radius-lg)] p-5">
+      <div className="flex items-start justify-between gap-3 mb-4">
+        <div>
+          <div className="text-[10px] font-black uppercase tracking-[0.2em] text-[var(--tt-fg-dim)] flex items-center gap-2">
+            <GitBranch size={12} strokeWidth={3} className={hasSignals ? "text-[var(--tt-warn-fg)]" : "text-[var(--tt-brand)]"} />
+            交给其他 Agent
+          </div>
+          <div className="mt-1 text-[11px] leading-relaxed text-[var(--tt-fg-muted)]">
+            生成精简交接包，由你确认后复制给另一个本地 agent；当前不会自动调度或接管任务。
+          </div>
+        </div>
+        <Badge variant={hasSignals ? "warn" : "neutral"} size="xs">
+          {hasSignals ? `${signals.length} 个交接信号` : "手动交接"}
+        </Badge>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-3">
+        <div className="rounded border border-[var(--tt-border)] bg-[var(--tt-sunken)] p-3 space-y-3">
+          <div>
+            <label className="block text-[9px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)] mb-1">
+              目标 Agent
+            </label>
+            <select
+              value={selectedTargetId}
+              onChange={(event) => onSelectTarget(event.target.value)}
+              className="w-full h-9 rounded-md border border-[var(--tt-border)] bg-[var(--tt-panel)] px-2 text-[12px] text-[var(--tt-fg)] outline-none"
+            >
+              {handoffTargetOptions.map((option) => (
+                <option key={option.id} value={option.id}>{option.label}</option>
+              ))}
+            </select>
+            <div className="mt-2 text-[10px] leading-relaxed text-[var(--tt-fg-muted)]">
+              {target.description}
+            </div>
+          </div>
+
+          <div>
+            <div className="text-[9px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)] mb-1">
+              建议原因
+            </div>
+            {signals.length > 0 ? (
+              <div className="space-y-1.5">
+                {signals.slice(0, 3).map((signal) => {
+                  const tone = qualityTone(signal.severity);
+                  return (
+                    <div key={signal.id} className={`rounded border px-2 py-1.5 bg-[var(--tt-panel)]/50 ${tone.border}`}>
+                      <div className={`text-[10px] font-semibold ${tone.text}`}>{signal.title}</div>
+                      <div className="mt-0.5 text-[9px] leading-relaxed text-[var(--tt-fg-dim)]">{signal.description}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-[10px] leading-relaxed text-[var(--tt-fg-muted)]">
+                没有明显异常，也可以手动交接给更适合的 agent 做第二阶段工作。
+              </div>
+            )}
+          </div>
+
+          <div>
+            <div className="text-[9px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)] mb-1">
+              命令模板
+            </div>
+            <div className="rounded border border-[var(--tt-border)] bg-[var(--tt-panel)]/60 p-2 font-mono text-[10px] leading-relaxed text-[var(--tt-fg-muted)] break-words">
+              {target.commandPreview}
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded border border-[var(--tt-border)] bg-[var(--tt-sunken)] p-3">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <div className="text-[9px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)]">
+              交接包预览
+            </div>
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={onCopyCommand} title="复制命令模板">
+                <Terminal size={13} />
+                复制命令
+              </Button>
+              <Button variant="primary" size="sm" onClick={onCopyPacket} title="复制交接包">
+                <Copy size={13} />
+                复制交接包
+              </Button>
+            </div>
+          </div>
+          <textarea
+            readOnly
+            value={packet}
+            className="w-full min-h-[220px] resize-y rounded-md border border-[var(--tt-border)] bg-[var(--tt-panel)]/70 p-3 font-mono text-[10px] leading-relaxed text-[var(--tt-fg-muted)] outline-none"
+          />
+          <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-[var(--tt-fg-dim)]">
+            <span>建议把交接包保存为本地文件后，将路径替换到 {"{handoff_file}"}。</span>
+            {copyStatus && <span className="text-[var(--tt-success-fg)]">{copyStatus}</span>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ModelSegmentsCard({ segments }: { segments: ModelSegment[] }) {
+  const totalTokens = segments.reduce((sum, segment) => sum + segment.tokens.total, 0);
+  const switches = segments.filter((segment) => segment.switchFrom);
+
+  return (
+    <div className="mb-8 bg-[var(--tt-panel)]/60 border border-[var(--tt-border)] rounded-[var(--tt-radius-lg)] p-5">
+      <div className="flex items-center justify-between gap-3 mb-4">
+        <div className="text-[10px] font-black uppercase tracking-[0.2em] text-[var(--tt-fg-dim)] flex items-center gap-2">
+          <Cpu size={12} strokeWidth={3} className="text-[var(--tt-brand)]" />
+          模型分段对比
+        </div>
+        <div className="text-[10px] font-mono text-[var(--tt-fg-muted)]">
+          {segments.length} 段 · {switches.length} 次切换
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        {segments.map((segment) => {
+          const share = totalTokens > 0 ? (segment.tokens.total / totalTokens) * 100 : 0;
+          return (
+            <div key={`${segment.index}-${segment.model}-${segment.startStep}`} className="rounded border border-[var(--tt-border)] bg-[var(--tt-sunken)] p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Badge variant="brand" size="xs" className="font-mono normal-case max-w-[320px] truncate" title={segment.model}>
+                      {segment.model}
+                    </Badge>
+                    <span className="text-[10px] font-mono text-[var(--tt-fg-dim)]">
+                      step {segment.startStep} - {segment.endStep}
+                    </span>
+                  </div>
+                  {segment.firstUserText && (
+                    <div className="mt-2 text-[11px] text-[var(--tt-fg-muted)] truncate" title={segment.firstUserText}>
+                      触发内容：{segment.firstUserText}
+                    </div>
+                  )}
+                  {segment.lastAssistantText && (
+                    <div className="mt-1 text-[11px] text-[var(--tt-fg)] truncate" title={segment.lastAssistantText}>
+                      最后回复：{segment.lastAssistantText}
+                    </div>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-right shrink-0">
+                  <MiniMetric label="Token" value={formatTokens(segment.tokens.total)} />
+                  <MiniMetric label="占比" value={`${share.toFixed(0)}%`} />
+                  <MiniMetric label="工具" value={String(segment.toolCalls)} />
+                  <MiniMetric label="异常" value={String(segment.errors)} tone={segment.errors > 0 ? "text-[var(--tt-danger-fg)]" : undefined} />
+                </div>
+              </div>
+              <div className="mt-3 h-1.5 rounded-full bg-[var(--tt-border)] overflow-hidden">
+                <div className="h-full rounded-full bg-[var(--tt-brand)]" style={{ width: `${Math.max(2, Math.min(100, share))}%` }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {switches.length > 0 && (
+        <div className="mt-4 space-y-2">
+          <div className="text-[9px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)]">切换点前后内容</div>
+          {switches.map((segment) => {
+            const sw = segment.switchFrom!;
+            return (
+              <details key={`${segment.index}-${sw.fromModel}-${sw.toModel}`} className="group rounded border border-[var(--tt-border)] bg-[var(--tt-sunken)]">
+                <summary className="cursor-pointer list-none px-3 py-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <ChevronRight size={13} className="text-[var(--tt-fg-dim)] transition-transform group-open:rotate-90" />
+                      <span className="text-[11px] text-[var(--tt-fg-muted)] truncate">
+                        step {sw.atStep}: <span className="font-mono text-[var(--tt-fg)]">{sw.fromModel}</span> → <span className="font-mono text-[var(--tt-brand)]">{sw.toModel}</span>
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono text-[var(--tt-fg-dim)] whitespace-nowrap">
+                      Δ工具 {signedDelta(segment.toolCalls, previousSegment(segments, segment)?.toolCalls)}
+                    </span>
+                  </div>
+                </summary>
+                <div className="border-t border-[var(--tt-border)] px-3 py-3 grid grid-cols-1 md:grid-cols-2 gap-2">
+                  <SwitchText title="切换前最后内容" text={sw.beforeText || "未捕获到切换前文本"} />
+                  <SwitchText title="切换后触发内容" text={sw.afterText || "未捕获到切换后文本"} />
+                  <SwitchMetricCompare previous={previousSegment(segments, segment)} current={segment} />
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MiniMetric({ label, value, tone }: { label: string; value: string; tone?: string }) {
+  return (
+    <div>
+      <div className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)]">{label}</div>
+      <div className={`text-[12px] font-semibold tabular ${tone ?? "text-[var(--tt-fg)]"}`}>{value}</div>
+    </div>
+  );
+}
+
+function SwitchText({ title, text }: { title: string; text: string }) {
+  return (
+    <div className="rounded border border-[var(--tt-border)] bg-[var(--tt-panel)]/50 p-2">
+      <div className="text-[9px] font-black uppercase tracking-[0.14em] text-[var(--tt-fg-dim)] mb-1">{title}</div>
+      <div className="text-[11px] leading-relaxed text-[var(--tt-fg-muted)]">{text}</div>
+    </div>
+  );
+}
+
+function SwitchMetricCompare({ previous, current }: { previous?: ModelSegment; current: ModelSegment }) {
+  if (!previous) return null;
+  return (
+    <div className="md:col-span-2 grid grid-cols-2 md:grid-cols-4 gap-2">
+      <CompareMetric label="Token" previous={previous.tokens.total} current={current.tokens.total} formatter={formatTokens} />
+      <CompareMetric label="工具调用" previous={previous.toolCalls} current={current.toolCalls} />
+      <CompareMetric label="异常" previous={previous.errors} current={current.errors} />
+      <CompareMetric label="回复数" previous={previous.assistantMessages} current={current.assistantMessages} />
+    </div>
+  );
+}
+
+function CompareMetric({ label, previous, current, formatter }: { label: string; previous: number; current: number; formatter?: (value: number) => string }) {
+  const delta = current - previous;
+  const fmt = formatter ?? ((value: number) => value.toLocaleString());
+  const tone = delta > 0 ? "text-[var(--tt-warn-fg)]" : delta < 0 ? "text-[var(--tt-success-fg)]" : "text-[var(--tt-fg-muted)]";
+  return (
+    <div className="rounded border border-[var(--tt-border)] bg-[var(--tt-panel)]/50 p-2">
+      <div className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)]">{label}</div>
+      <div className="mt-1 text-[11px] tabular text-[var(--tt-fg)]">{fmt(previous)} → {fmt(current)}</div>
+      <div className={`text-[10px] tabular ${tone}`}>{delta === 0 ? "0" : `${delta > 0 ? "+" : ""}${formatter ? formatTokens(Math.abs(delta)) : delta.toLocaleString()}`}</div>
+    </div>
+  );
+}
+
+function previousSegment(segments: ModelSegment[], segment: ModelSegment): ModelSegment | undefined {
+  return segments.find((item) => item.index === segment.index - 1);
+}
+
+function signedDelta(current: number, previous?: number): string {
+  if (typeof previous !== "number") return "—";
+  const delta = current - previous;
+  if (delta === 0) return "0";
+  return `${delta > 0 ? "+" : ""}${delta}`;
+}
+
+function QualityInsightsCard({ insights, eventCount }: { insights: QualityInsight[]; eventCount: number }) {
+  const topSeverity = insights[0]?.severity;
+  const tone = topSeverity ? qualityTone(topSeverity) : qualityTone("watch");
+
+  return (
+    <div className="mb-8 bg-[var(--tt-panel)]/60 border border-[var(--tt-border)] rounded-[var(--tt-radius-lg)] p-5">
+      <div className="flex items-center justify-between gap-3 mb-4">
+        <div className="text-[10px] font-black uppercase tracking-[0.2em] text-[var(--tt-fg-dim)] flex items-center gap-2">
+          <AlertTriangle size={12} strokeWidth={3} className={insights.length > 0 ? tone.icon : "text-[var(--tt-success-fg)]"} />
+          会话质量洞察
+        </div>
+        <div className="text-[10px] font-mono text-[var(--tt-fg-muted)]">
+          已扫描 {eventCount.toLocaleString()} 个事件
+        </div>
+      </div>
+
+      {insights.length === 0 ? (
+        <div className="bg-[var(--tt-sunken)] border border-[var(--tt-border)] rounded-[var(--tt-radius)] px-3 py-3 flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[12px] font-semibold text-[var(--tt-success-fg)]">未检测到会话质量异常</div>
+            <div className="text-[10px] text-[var(--tt-fg-dim)] mt-0.5">当前没有任何已配置风险规则超过阈值。</div>
+          </div>
+          <Badge variant="success" size="xs">低风险</Badge>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {insights.map((insight) => {
+            const itemTone = qualityTone(insight.severity);
+            return (
+              <details key={insight.id} className={`group bg-[var(--tt-sunken)] border rounded-[var(--tt-radius)] ${itemTone.border}`}>
+                <summary className="cursor-pointer list-none px-3 py-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <ChevronRight size={13} className="text-[var(--tt-fg-dim)] transition-transform group-open:rotate-90" />
+                        <span className={`text-[12px] font-semibold ${itemTone.text}`}>{insight.title}</span>
+                        <span className="text-[10px] font-mono tabular text-[var(--tt-fg-dim)]">{formatQualityCount(insight)}</span>
+                      </div>
+                      <div className="text-[10px] text-[var(--tt-fg-muted)] mt-1 leading-relaxed pl-5">{insight.description}</div>
+                    </div>
+                    <span className={`shrink-0 rounded px-2 py-1 text-[9px] font-black uppercase tracking-[0.16em] ${itemTone.badge}`}>
+                      {severityLabel(insight.severity)}
+                    </span>
+                  </div>
+                </summary>
+                <div className="border-t border-[var(--tt-border)] px-3 py-3 space-y-3">
+                  <div className="rounded border border-[var(--tt-border)] bg-[var(--tt-panel)]/60 p-3">
+                    <div className="text-[9px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)] mb-1">建议计划</div>
+                    <div className="text-[11px] leading-relaxed text-[var(--tt-fg)]">{insight.recommendation}</div>
+                  </div>
+                  {insight.evidence.length > 0 && (
+                    <div>
+                      <div className="text-[9px] font-black uppercase tracking-[0.16em] text-[var(--tt-fg-dim)] mb-2">命中明细</div>
+                      <div className="space-y-1.5">
+                        {insight.evidence.map((item) => (
+                          <div key={`${insight.id}-${item.step}-${item.type}`} className="rounded border border-[var(--tt-border)] bg-[var(--tt-panel)]/45 p-2">
+                            <div className="flex items-center justify-between gap-2 text-[9px] font-mono text-[var(--tt-fg-dim)] mb-1">
+                              <span>step {item.step.toString().padStart(3, "0")} · {item.type}</span>
+                              {item.timestamp && <span>{new Date(item.timestamp).toLocaleTimeString()}</span>}
+                            </div>
+                            <div className="text-[10px] leading-relaxed text-[var(--tt-fg-muted)] break-words">{item.snippet}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function qualityTone(severity: QualitySeverity) {
+  if (severity === "critical") {
+    return {
+      icon: "text-red-400",
+      text: "text-red-300",
+      border: "border-red-500/35",
+      badge: "bg-red-500/15 text-red-200 border border-red-500/30",
+    };
+  }
+  if (severity === "high") {
+    return {
+      icon: "text-[var(--tt-danger-fg)]",
+      text: "text-[var(--tt-danger-fg)]",
+      border: "border-red-500/25",
+      badge: "bg-red-500/10 text-[var(--tt-danger-fg)] border border-red-500/25",
+    };
+  }
+  return {
+    icon: "text-[var(--tt-warn-fg)]",
+    text: "text-[var(--tt-warn-fg)]",
+    border: "border-amber-500/25",
+    badge: "bg-amber-500/10 text-[var(--tt-warn-fg)] border border-amber-500/25",
+  };
+}
+
+function severityLabel(severity: QualitySeverity): string {
+  if (severity === "critical") return "严重";
+  if (severity === "high") return "高风险";
+  return "需关注";
+}
+
+function formatQualityCount(insight: QualityInsight): string {
+  if (insight.id === "token-volume") return formatTokens(insight.count);
+  if (insight.id === "long-running") return `${insight.count}m`;
+  return insight.count.toLocaleString();
+}
+
+const CONTEXT_USAGE_AGENT_LABELS: Record<string, string> = {
+  claude: "Claude Code", codex: "Codex", cursor: "Cursor", gemini: "Gemini CLI",
+  antigravity: "Antigravity", qwen: "Qwen Code", opencode: "OpenCode", grok: "Grok",
+  copilot: "Copilot", hermes: "Hermes", vibe: "Vibe",
+};
+
+function ContextUsageCard({ turns, agent, events, context }: { turns: ContextUsageTurn[]; agent: string | null; events: ContextUsageEvent[]; context: any }) {
+  const agentLabel = (agent && CONTEXT_USAGE_AGENT_LABELS[agent]) ?? agent ?? "该 agent";
+  // Index (into `turns`) of the turn whose composition detail is open, or null.
+  const [detailIndex, setDetailIndex] = useState<number | null>(null);
+
+  // Consistent across agents: the card is always present. When the trace carries
+  // no per-call token readings (grok / copilot / hermes and the like), we can't
+  // honestly decompose context, so we say so rather than fabricate numbers.
+  if (turns.length === 0) {
+    return (
+      <div className="mb-8 bg-[var(--tt-panel)]/60 border border-[var(--tt-border)] rounded-[var(--tt-radius-lg)] p-5">
+        <div className="text-[10px] font-black uppercase tracking-[0.2em] text-[var(--tt-fg-dim)] flex items-center gap-2 mb-3">
+          <Activity size={12} strokeWidth={3} className="text-[var(--tt-brand)]" />
+          Context Usage by Message
+        </div>
+        <div className="flex items-start gap-2.5 text-[12px] text-[var(--tt-fg-muted)] bg-[var(--tt-sunken)]/70 border border-[var(--tt-border)] rounded-[var(--tt-radius)] p-3">
+          <Info size={14} className="text-[var(--tt-fg-faint)] shrink-0 mt-0.5" />
+          <div>
+            <span className="text-[var(--tt-fg)]">{agentLabel}</span> 的会话记录里没有逐条 token 读数,无法按消息分解上下文 (历史 / 本次输入 / 工具动态)。
+            <div className="text-[11px] text-[var(--tt-fg-dim)] mt-1">支持分解的 agent:Claude Code、Codex、OpenCode 等会逐条记录 token 的会话。</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const latest = turns[turns.length - 1];
+  const peak = turns.reduce((best, turn) => (
+    turn.peakInputTokens > best.peakInputTokens ? turn : best
+  ), turns[0]);
+  const totalCalls = turns.reduce((sum, turn) => sum + turn.calls, 0);
+  // Only Codex logs a model_context_window, so % is shown only when it's known.
+  const hasWindow = turns.some((t) => t.contextWindow != null);
+  const latestPct = latest.peakContextPercent ?? 0;
+  const peakPct = peak.peakContextPercent ?? 0;
+  const pressureTone =
+    peakPct >= 85 ? "text-[var(--tt-danger-fg)]" :
+    peakPct >= 70 ? "text-[var(--tt-warn-fg)]" :
+    "text-[var(--tt-success-fg)]";
+  const recentTurns = turns.slice(-6).reverse();
+
+  return (
+    <div className="mb-8 bg-[var(--tt-panel)]/60 border border-[var(--tt-border)] rounded-[var(--tt-radius-lg)] p-5">
+      <div className="flex items-center justify-between gap-3 mb-4">
+        <div className="text-[10px] font-black uppercase tracking-[0.2em] text-[var(--tt-fg-dim)] flex items-center gap-2">
+          <Activity size={12} strokeWidth={3} className="text-[var(--tt-brand)]" />
+          Context Usage by Message
+        </div>
+        <div className="text-[10px] font-mono text-[var(--tt-fg-muted)]">
+          {turns.length} user turns · {totalCalls} model calls
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 mb-4">
+        <ContextMetric label="Latest context" value={formatTokens(latest.totalContextTokens)} detail={hasWindow ? `${latestPct.toFixed(1)}%` : "context"} tone={hasWindow && latestPct >= 70 ? pressureTone : undefined} />
+        <ContextMetric label="Session peak" value={formatTokens(peak.peakInputTokens)} detail={hasWindow ? `${peakPct.toFixed(1)}%` : "peak"} tone={hasWindow ? pressureTone : undefined} />
+        <ContextMetric label="Window" value={hasWindow ? formatTokens(latest.contextWindow ?? peak.contextWindow) : "—"} detail="tokens" />
+        <ContextMetric label="Cached latest" value={formatTokens(latest.cachedInputTokens)} detail={`${latest.calls} calls`} />
+      </div>
+
+      <div
+        onClick={() => setDetailIndex(turns.length - 1)}
+        className="bg-[var(--tt-sunken)] border border-[var(--tt-border)] rounded-[var(--tt-radius)] p-3 mb-4 cursor-pointer hover:border-[var(--tt-brand)]/50 transition-colors"
+        title="点击查看本轮上下文构成详情"
+      >
+        <div className="flex items-center justify-between text-[11px] mb-2">
+          <div className="min-w-0">
+            <div className="text-[10px] uppercase tracking-[0.16em] text-[var(--tt-fg-dim)] flex items-center gap-1.5">Latest User Message <span className="text-[var(--tt-brand)] normal-case tracking-normal">· 点击看构成</span></div>
+            <div className="text-[12px] font-medium text-[var(--tt-fg)] truncate mt-0.5">{latest.label}</div>
+          </div>
+          <div className="font-mono tabular text-[var(--tt-fg)] shrink-0 ml-3">
+            {formatTokens(latest.totalContextTokens)}
+            {hasWindow && <span className="text-[var(--tt-fg-dim)] ml-2">{latestPct.toFixed(1)}%</span>}
+          </div>
+        </div>
+        <div className="h-1.5 w-full bg-[var(--tt-border)] rounded-full overflow-hidden flex">
+          <div className="h-full bg-[var(--tt-fg-faint)]" style={{ width: `${ctxPct(latest.priorContextTokens, latest.totalContextTokens)}%` }} title="历史上下文" />
+          <div className="h-full bg-emerald-400" style={{ width: `${ctxPct(latest.messageInputTokens, latest.totalContextTokens)}%` }} title="本次输入内容" />
+          <div className="h-full bg-sky-400" style={{ width: `${ctxPct(latest.toolDynamicTokens, latest.totalContextTokens)}%` }} title="工具调用 (动态)" />
+        </div>
+        <div className="flex items-center gap-x-3 gap-y-1 flex-wrap mt-2 text-[10px] font-mono text-[var(--tt-fg-muted)]">
+          <span className="inline-flex items-center gap-1"><span className="inline-block w-2 h-2 rounded-sm bg-[var(--tt-fg-faint)]" />历史 {formatTokens(latest.priorContextTokens)}</span>
+          <span className="inline-flex items-center gap-1"><span className="inline-block w-2 h-2 rounded-sm bg-emerald-400" />本次输入 {formatTokens(latest.messageInputTokens)}</span>
+          <span className="inline-flex items-center gap-1"><span className="inline-block w-2 h-2 rounded-sm bg-sky-400" />工具动态 {formatTokens(latest.toolDynamicTokens)}</span>
+          <span className="ml-auto text-[var(--tt-fg-dim)]">总 = 历史 + 本次 + 工具 = {formatTokens(latest.totalContextTokens)}</span>
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        {recentTurns.map((turn) => (
+          <div
+            key={`${turn.turnIndex}-${turn.userStep}`}
+            onClick={() => setDetailIndex(turns.indexOf(turn))}
+            title="点击查看本轮上下文构成详情"
+            className={`grid items-center gap-3 text-[11px] bg-[var(--tt-sunken)]/70 border border-[var(--tt-border)] rounded px-2.5 py-2 cursor-pointer hover:border-[var(--tt-brand)]/50 transition-colors ${hasWindow ? "grid-cols-[1fr_auto_auto]" : "grid-cols-[1fr_auto]"}`}
+          >
+            <div className="min-w-0">
+              <div className="text-[var(--tt-fg)] truncate">{turn.label}</div>
+              <div className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)] mt-0.5">
+                {turn.calls} calls · output {formatTokens(turn.outputTokens)} · reasoning {formatTokens(turn.reasoningOutputTokens)}
+              </div>
+            </div>
+            <TurnTokenBreakdown turn={turn} />
+            {hasWindow && (
+              <div className={`font-mono tabular w-12 text-right ${(turn.peakContextPercent ?? 0) >= 70 ? pressureTone : "text-[var(--tt-fg-muted)]"}`}>
+                {(turn.peakContextPercent ?? 0).toFixed(1)}%
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {detailIndex != null && turns[detailIndex] && (
+        <TurnContextDetailModal
+          turns={turns}
+          index={detailIndex}
+          events={events}
+          context={context}
+          agentLabel={agentLabel}
+          onClose={() => setDetailIndex(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+// Full-screen detail of one turn's context composition — what the 历史 / 本次输入 /
+// 工具动态 token numbers actually contain. Shows verbatim content where the agent
+// logs it (user message, prior turns, system prompt/instructions for Codex) and an
+// honest token-only note where it doesn't (Claude never persists its system prompt).
+function TurnContextDetailModal({ turns, index, events, context, agentLabel, onClose }: {
+  turns: ContextUsageTurn[]; index: number; events: ContextUsageEvent[]; context: any; agentLabel: string; onClose: () => void;
+}) {
+  const turn = turns[index];
+  const details = useMemo(() => collectTurnDetails(events, turns, index), [events, turns, index]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const priorFromTurns = details.priorTurns.reduce((sum, t) => sum + t.contributionTokens, 0);
+  // Whatever 历史 isn't explained by prior conversation turns is the baseline
+  // default context: system prompt + tool definitions + CLAUDE.md / project config.
+  const baselineTokens = Math.max(0, turn.priorContextTokens - priorFromTurns);
+  const systemPrompt: string | undefined = context?.systemPrompt;
+  const instructions: string | undefined = context?.instructions;
+  const skills = Array.isArray(context?.projectConfig?.skills) ? context.projectConfig.skills : [];
+  const mcps = Array.isArray(context?.projectConfig?.mcpServers)
+    ? context.projectConfig.mcpServers
+    : Array.isArray(context?.projectConfig?.mcps) ? context.projectConfig.mcps : [];
+  const hasDefaultText = !!(systemPrompt || instructions || skills.length || mcps.length || details.injected.length);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center p-4 sm:p-8 bg-black/50 backdrop-blur-sm" onClick={onClose}>
+      <div
+        className="relative w-full max-w-2xl max-h-full overflow-y-auto bg-[var(--tt-panel)] border border-[var(--tt-border-strong)] rounded-[var(--tt-radius-lg)] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sticky top-0 bg-[var(--tt-panel)] border-b border-[var(--tt-border)] px-5 py-3.5 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-[10px] font-black uppercase tracking-[0.2em] text-[var(--tt-fg-dim)] flex items-center gap-2">
+              <Activity size={12} strokeWidth={3} className="text-[var(--tt-brand)]" />
+              本轮上下文构成
+            </div>
+            <div className="text-[13px] font-medium text-[var(--tt-fg)] truncate mt-1">{turn.label}</div>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="text-right font-mono">
+              <div className="text-[14px] font-semibold text-[var(--tt-fg)]">{formatTokens(turn.totalContextTokens)}</div>
+              <div className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)]">总上下文</div>
+            </div>
+            <button onClick={onClose} title="关闭 (Esc)" className="h-7 w-7 grid place-items-center rounded-md text-[var(--tt-fg-muted)] hover:text-[var(--tt-fg)] hover:tt-tint-1 transition-colors">✕</button>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {/* 历史上下文 */}
+          <DetailSection color="bg-[var(--tt-fg-faint)]" title="历史上下文" tokens={turn.priorContextTokens}>
+            {/* 默认上下文 baseline */}
+            <div className="rounded-[var(--tt-radius)] border border-[var(--tt-border)] bg-[var(--tt-sunken)] p-3">
+              <div className="flex items-center justify-between mb-1.5">
+                <div className="text-[11px] font-semibold text-[var(--tt-fg)]">默认上下文 · 系统提示 + 工具 + 项目配置</div>
+                <div className="font-mono tabular text-[11px] text-[var(--tt-fg-muted)]">≈ {formatTokens(baselineTokens)}</div>
+              </div>
+              {index === 0 && (
+                <div className="text-[10px] text-[var(--tt-warn-fg)] mb-1.5">首轮的系统提示 / CLAUDE.md 已计入“本次输入内容”,无法单独拆分其 token。</div>
+              )}
+              {instructions && (
+                <DetailPre label="Instructions / CLAUDE.md" text={instructions} />
+              )}
+              {systemPrompt && (
+                <DetailPre label="System prompt" text={systemPrompt} />
+              )}
+              {(skills.length > 0 || mcps.length > 0) && (
+                <div className="mt-2 text-[10px] text-[var(--tt-fg-muted)] space-y-0.5">
+                  {skills.length > 0 && <div><span className="text-[var(--tt-fg-dim)] uppercase tracking-[0.14em]">Skills:</span> {skills.map((s: any) => s.name || s).join(", ")}</div>}
+                  {mcps.length > 0 && <div><span className="text-[var(--tt-fg-dim)] uppercase tracking-[0.14em]">MCP:</span> {mcps.map((m: any) => m.name || m).join(", ")}</div>}
+                </div>
+              )}
+              {details.injected.length > 0 && (
+                <div className="mt-2 space-y-1.5">
+                  <div className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)]">注入上下文 · {details.injected.length} 项</div>
+                  {details.injected.map((it, i) => (
+                    <details key={i} className="group/inj rounded border border-[var(--tt-border)] bg-[var(--tt-panel)]">
+                      <summary className="flex items-center gap-2 px-2.5 py-1.5 cursor-pointer text-[11px] text-[var(--tt-fg)] list-none">
+                        <ChevronRight size={11} className="text-[var(--tt-fg-faint)] group-open/inj:rotate-90 transition-transform shrink-0" />
+                        <span className="font-medium">{it.label}</span>
+                        <span className="text-[var(--tt-fg-muted)] truncate">{it.summary.replace(/\s+/g, " ").slice(0, 80)}</span>
+                      </summary>
+                      <pre className="text-[10px] font-mono text-[var(--tt-fg-muted)] whitespace-pre-wrap break-words border-t border-[var(--tt-border)] p-2.5 max-h-56 overflow-y-auto">{it.summary.slice(0, 6000)}{it.summary.length > 6000 ? "\n…(截断)" : ""}</pre>
+                    </details>
+                  ))}
+                </div>
+              )}
+              {!hasDefaultText && (
+                <div className="text-[10px] text-[var(--tt-fg-muted)] leading-relaxed">
+                  {agentLabel} 不会把系统提示与工具定义的原文写入会话记录,这里只能给出它们占用的 token 量(≈ {formatTokens(baselineTokens)})。
+                </div>
+              )}
+            </div>
+            {/* 之前的对话 */}
+            <div className="mt-2">
+              <div className="text-[10px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)] mb-1">之前的对话 · {details.priorTurns.length} 轮</div>
+              {details.priorTurns.length === 0 ? (
+                <div className="text-[11px] text-[var(--tt-fg-muted)]">本轮是首条用户消息,没有更早的对话。</div>
+              ) : (
+                <div className="space-y-1">
+                  {details.priorTurns.map((p) => (
+                    <div key={p.turnIndex} className="flex items-center justify-between gap-3 text-[11px] bg-[var(--tt-sunken)]/70 border border-[var(--tt-border)] rounded px-2.5 py-1.5">
+                      <span className="text-[var(--tt-fg)] truncate">{p.label}</span>
+                      <span className="font-mono tabular text-[var(--tt-fg-muted)] shrink-0">+{formatTokens(p.contributionTokens)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </DetailSection>
+
+          {/* 本次输入内容 */}
+          <DetailSection color="bg-emerald-400" title="本次输入内容" tokens={turn.messageInputTokens}>
+            {turn.fullText ? (
+              <pre className="text-[11px] font-mono text-[var(--tt-fg-muted)] whitespace-pre-wrap break-words bg-[var(--tt-sunken)] border border-[var(--tt-border)] rounded-[var(--tt-radius)] p-3 max-h-72 overflow-y-auto">{turn.fullText}</pre>
+            ) : (
+              <div className="text-[11px] text-[var(--tt-fg-muted)]">(无文本内容)</div>
+            )}
+          </DetailSection>
+
+          {/* 工具调用 (动态) */}
+          <DetailSection color="bg-sky-400" title="工具调用 (动态)" tokens={turn.toolDynamicTokens}>
+            {details.toolCalls.length === 0 ? (
+              <div className="text-[11px] text-[var(--tt-fg-muted)]">本轮没有可解析的工具调用;该增量来自模型在本轮内累加的工具结果 / 推理。</div>
+            ) : (
+              <div className="space-y-1">
+                {details.toolCalls.map((t, i) => (
+                  <div key={i} className="text-[11px] bg-[var(--tt-sunken)]/70 border border-[var(--tt-border)] rounded px-2.5 py-1.5">
+                    <span className="font-mono text-[var(--tt-cyan-fg)]">{t.name}</span>
+                    {t.preview && <span className="text-[var(--tt-fg-muted)] ml-2 break-all">{t.preview}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </DetailSection>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DetailSection({ color, title, tokens, children }: { color: string; title: string; tokens: number; children: React.ReactNode }) {
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center gap-2 text-[12px] font-semibold text-[var(--tt-fg)]">
+          <span className={`inline-block w-2.5 h-2.5 rounded-sm ${color}`} />
+          {title}
+        </div>
+        <div className="font-mono tabular text-[12px] text-[var(--tt-fg)]">{formatTokens(tokens)}</div>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function DetailPre({ label, text }: { label: string; text: string }) {
+  return (
+    <div className="mt-1.5">
+      <div className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)] mb-1">{label}</div>
+      <pre className="text-[10px] font-mono text-[var(--tt-fg-muted)] whitespace-pre-wrap break-words bg-[var(--tt-panel)] border border-[var(--tt-border)] rounded-lg p-2.5 max-h-48 overflow-y-auto">{text.slice(0, 6000)}{text.length > 6000 ? "\n…(截断)" : ""}</pre>
+    </div>
+  );
+}
+
+function ctxPct(part: number, total: number): number {
+  return total > 0 ? Math.round((part / total) * 100) : 0;
+}
+
+// Per-turn context decomposition: 总 = 历史 + 本次输入内容 + 工具调用(动态).
+// Renders the total + a 3-segment mini-bar, with a layered detail card on hover
+// that breaks the number down and shows the verbatim user-message text — so a
+// "20.7k for one short line" reads as "mostly 历史, tiny 本次输入".
+function TurnTokenBreakdown({ turn }: { turn: ContextUsageTurn }) {
+  const total = turn.totalContextTokens || turn.peakInputTokens || 0;
+  const segs = [
+    { key: "prior", label: "历史上下文", hint: "默认 system + 工具 + CLAUDE.md + 之前对话", tokens: turn.priorContextTokens, color: "bg-[var(--tt-fg-faint)]" },
+    { key: "msg", label: "本次输入内容", hint: "你这条消息引起的上下文跳变", tokens: turn.messageInputTokens, color: "bg-emerald-400" },
+    { key: "tool", label: "工具调用 (动态)", hint: "本轮跑工具时累加进上下文的量", tokens: turn.toolDynamicTokens, color: "bg-sky-400" },
+  ];
+  return (
+    <div className="group/bd relative flex items-center gap-2 justify-end cursor-help">
+      <span className="font-mono tabular text-[var(--tt-fg)]">{formatTokens(total)}</span>
+      <span className="hidden sm:flex h-1.5 w-16 rounded-full overflow-hidden bg-[var(--tt-border)]">
+        {segs.map((s) => (
+          <span key={s.key} className={s.color} style={{ width: `${ctxPct(s.tokens, total)}%` }} />
+        ))}
+      </span>
+      <div className="hidden group-hover/bd:block absolute right-0 top-full mt-1.5 z-40 w-72 rounded-[var(--tt-radius)] border border-[var(--tt-border-strong)] bg-[var(--tt-panel)] shadow-xl p-3 text-left cursor-default">
+        <div className="text-[9px] font-black uppercase tracking-[0.18em] text-[var(--tt-fg-dim)] mb-2">本轮上下文构成</div>
+        <div className="space-y-2">
+          {segs.map((s) => (
+            <div key={s.key}>
+              <div className="flex items-center justify-between text-[11px] gap-2">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <span className={`inline-block w-2 h-2 rounded-sm shrink-0 ${s.color}`} />
+                  <span className="text-[var(--tt-fg)] truncate">{s.label}</span>
+                </span>
+                <span className="font-mono tabular text-[var(--tt-fg)] shrink-0">
+                  {formatTokens(s.tokens)} <span className="text-[var(--tt-fg-dim)]">{ctxPct(s.tokens, total)}%</span>
+                </span>
+              </div>
+              <div className="text-[9px] text-[var(--tt-fg-muted)] pl-3.5 mt-0.5">{s.hint}</div>
+            </div>
+          ))}
+        </div>
+        <div className="flex items-center justify-between text-[11px] mt-2 pt-2 border-t border-[var(--tt-border)]">
+          <span className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-fg-dim)]">总 = 历史 + 本次 + 工具</span>
+          <span className="font-mono tabular font-semibold text-[var(--tt-fg)]">{formatTokens(total)}</span>
+        </div>
+        {turn.fullText && (
+          <div className="mt-2 pt-2 border-t border-[var(--tt-border)]">
+            <div className="text-[9px] uppercase tracking-[0.14em] text-[var(--tt-success-fg)] mb-1">本次输入内容原文</div>
+            <div className="text-[11px] text-[var(--tt-fg-muted)] max-h-28 overflow-y-auto whitespace-pre-wrap break-words leading-snug">
+              {turn.fullText.slice(0, 600)}{turn.fullText.length > 600 ? "…" : ""}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ContextMetric({ label, value, detail, tone }: { label: string; value: string; detail: string; tone?: string }) {
+  return (
+    <div className="bg-[var(--tt-sunken)] border border-[var(--tt-border)] rounded px-3 py-2">
+      <div className="text-[9px] uppercase tracking-[0.16em] text-[var(--tt-fg-dim)]">{label}</div>
+      <div className={`text-[15px] font-semibold tabular mt-1 ${tone ?? "text-[var(--tt-fg)]"}`}>{value}</div>
+      <div className="text-[10px] font-mono text-[var(--tt-fg-muted)] mt-0.5">{detail}</div>
     </div>
   );
 }
