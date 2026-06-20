@@ -5,8 +5,8 @@
       "title": "See what fills your context window",
       "highlights": [
         {
-          "title": "Per-message context breakdown for every agent",
-          "description": "Each session page now has a \"Context Usage by Message\" card that splits every turn's context into history + this message + tool calls — so a short prompt that somehow costs 20k tokens reads plainly as \"mostly history, a sliver of new input.\" It works for every agent that logs per-call token counts (Claude Code, Codex, OpenCode and more); agents that don't record per-message tokens say so instead of inventing numbers.",
+          "title": "Per-message context breakdown",
+          "description": "Each session page now has a \"Context Usage by Message\" card that splits every turn's context into history + this message + tool calls — so a short prompt that somehow costs 20k tokens reads plainly as \"mostly history, a sliver of new input.\" Supported for Claude Code, Codex and OpenCode (the agents that log per-call token counts); other agents show a short note instead of inventing numbers.",
           "href": "/"
         },
         {

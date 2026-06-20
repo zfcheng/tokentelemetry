@@ -396,12 +396,12 @@ export default function SessionDetailPage() {
     return { total: events.length, toolCalls, reasoning, userTurns, errors, duration };
   }, [events]);
 
-  // Built for every agent — the parser sniffs each agent's trace shape and yields
-  // [] when a session carries no per-call token readings (handled by the card's
-  // placeholder), so the card stays present for a consistent experience.
+  // Limited to agents whose decomposition we've verified against real traces
+  // (Claude / Codex / OpenCode). Other agents fall through to the card's
+  // placeholder rather than risk speculative, unvalidated numbers.
   const contextUsageTurns = useMemo(
-    () => buildContextUsageTurns(rawEvents),
-    [rawEvents]
+    () => (agent && CONTEXT_USAGE_SUPPORTED.has(agent) ? buildContextUsageTurns(rawEvents) : []),
+    [agent, rawEvents]
   );
 
   const qualityInsights = useMemo(
@@ -1689,14 +1689,17 @@ const CONTEXT_USAGE_AGENT_LABELS: Record<string, string> = {
   copilot: "Copilot", hermes: "Hermes", vibe: "Vibe",
 };
 
+// Agents whose per-message context decomposition is verified against real traces.
+const CONTEXT_USAGE_SUPPORTED = new Set(["claude", "codex", "opencode"]);
+
 function ContextUsageCard({ turns, agent, events, context }: { turns: ContextUsageTurn[]; agent: string | null; events: ContextUsageEvent[]; context: any }) {
   const agentLabel = (agent && CONTEXT_USAGE_AGENT_LABELS[agent]) ?? agent ?? "该 agent";
   // Index (into `turns`) of the turn whose composition detail is open, or null.
   const [detailIndex, setDetailIndex] = useState<number | null>(null);
 
-  // Consistent across agents: the card is always present. When the trace carries
-  // no per-call token readings (grok / copilot / hermes and the like), we can't
-  // honestly decompose context, so we say so rather than fabricate numbers.
+  // The card stays present for a consistent experience, but only the verified
+  // agents (Claude / Codex / OpenCode) get a real decomposition; everything else
+  // shows this placeholder rather than speculative or fabricated numbers.
   if (turns.length === 0) {
     return (
       <div className="mb-8 bg-[var(--tt-panel)]/60 border border-[var(--tt-border)] rounded-[var(--tt-radius-lg)] p-5">
@@ -1707,8 +1710,8 @@ function ContextUsageCard({ turns, agent, events, context }: { turns: ContextUsa
         <div className="flex items-start gap-2.5 text-[12px] text-[var(--tt-fg-muted)] bg-[var(--tt-sunken)]/70 border border-[var(--tt-border)] rounded-[var(--tt-radius)] p-3">
           <Info size={14} className="text-[var(--tt-fg-faint)] shrink-0 mt-0.5" />
           <div>
-            <span className="text-[var(--tt-fg)]">{agentLabel}</span> 的会话记录里没有逐条 token 读数,无法按消息分解上下文 (历史 / 本次输入 / 工具动态)。
-            <div className="text-[11px] text-[var(--tt-fg-dim)] mt-1">支持分解的 agent:Claude Code、Codex、OpenCode 等会逐条记录 token 的会话。</div>
+            <span className="text-[var(--tt-fg)]">{agentLabel}</span> 暂不支持按消息分解上下文用量 (历史 / 本次输入 / 工具动态)。
+            <div className="text-[11px] text-[var(--tt-fg-dim)] mt-1">已支持的 agent:Claude Code、Codex、OpenCode。</div>
           </div>
         </div>
       </div>
