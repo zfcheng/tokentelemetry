@@ -103,6 +103,25 @@ test("groups Codex token counts under the latest user message", () => {
   assert.equal(turns[1].totalContextTokens, 850);
 });
 
+test("ignores Codex injected-context messages so the real prompt keeps its turn", () => {
+  const usage = (input) => ({
+    type: "event_msg",
+    payload: { type: "token_count", info: { last_token_usage: { input_tokens: input, total_tokens: input }, model_context_window: 1000 } },
+  });
+  const turns = buildContextUsageTurns([
+    { type: "event_msg", payload: { type: "user_message", message: "Real prompt" } },
+    // Codex injects these as role=user response items — must not become turns.
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>\ncwd=/x\n</environment_context>" }] } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<codex_internal_context source=\"x\">state</codex_internal_context>" }] } },
+    usage(500),
+  ]);
+
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].label, "Real prompt");
+  assert.equal(turns[0].calls, 1);
+  assert.equal(turns[0].totalContextTokens, 500);
+});
+
 test("returns an empty list when a trace has no token_count events", () => {
   const turns = buildContextUsageTurns([
     { type: "session_meta", payload: { id: "abc" } },

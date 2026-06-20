@@ -411,13 +411,19 @@ function previewValue(value: unknown): string {
   return text.replace(/\s+/g, " ").trim().slice(0, 140);
 }
 
+// Codex injects context (environment, internal state) as role=user message items
+// wrapped in these tags. They are NOT user turns — counting them steals the model
+// calls that belong to the real preceding prompt and mislabels the turn.
+const INJECTED_CONTEXT_RE = /^<\/?(codex_internal_context|environment_context|user_instructions|system_reminder)\b/i;
+
 // Detects a *real* user turn across every agent's event shape and returns its
 // text, or null. Tool-result events (logged as role=user with only tool_result
-// blocks and no text) are intentionally excluded — they are not user turns.
+// blocks and no text) and injected-context wrappers are intentionally excluded.
 function userMessageText(event: ContextUsageEvent): string | null {
   // Codex: event_msg/user_message carries the text as a plain string.
   if (event.type === "event_msg" && event.payload?.type === "user_message") {
-    return nonEmpty(typeof event.payload.message === "string" ? event.payload.message : "");
+    const msg = typeof event.payload.message === "string" ? event.payload.message : "";
+    return INJECTED_CONTEXT_RE.test(msg.trim()) ? null : nonEmpty(msg);
   }
 
   const isAssistant =
@@ -439,6 +445,7 @@ function userMessageText(event: ContextUsageEvent): string | null {
     contentText(event.message?.content) ||
     contentText(event.payload?.content) ||
     contentText(event.content);
+  if (INJECTED_CONTEXT_RE.test(text.trim())) return null;
   return nonEmpty(text);
 }
 
